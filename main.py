@@ -4,6 +4,7 @@ import json
 import time
 import asyncio
 from typing import Dict
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException
@@ -18,6 +19,10 @@ STUDENT_EMAIL = os.getenv("STUDENT_EMAIL")
 # Evaluation constants
 EVAL_API = "https://tds-llm-analysis.s-anand.net/submit"
 EVAL_URL = "https://tds-llm-analysis.s-anand.net/project2"
+
+# Global state
+CURRENT_QUIZ_URL = None
+SOLVER_RUNNING = False
 
 
 # ---------------------------
@@ -39,13 +44,25 @@ def extract_body(html: str) -> str:
     return m.group(1) if m else html
 
 
-def extract_submit_url(body_html: str) -> str:
+def extract_submit_url(body_html: str, page_url: str) -> str:
+    """
+    Extract submit URL from human-readable HTML instructions.
+    Example path in HTML: /project2-uv
+    """
     print("[PARSE] Extracting submit URL from body")
-    m = re.search(r'url=([^\"]+)', body_html)
+
+    # Match paths like /project2-uv, /project2-xyz, etc.
+    m = re.search(r'/project2-[a-zA-Z0-9\-]+', body_html)
     if not m:
-        raise ValueError("Submit URL not found in HTML body.")
-    print(f"[PARSE] Submit URL found: {m.group(1)}")
-    return m.group(1)
+        raise ValueError("Submit URL path not found in HTML body.")
+
+    submit_path = m.group(0)
+
+    parsed = urlparse(page_url)
+    submit_url = f"{parsed.scheme}://{parsed.netloc}{submit_path}"
+
+    print(f"[PARSE] Submit URL constructed: {submit_url}")
+    return submit_url
 
 
 async def post_answer(url: str, payload: dict) -> Dict:
@@ -60,15 +77,49 @@ async def post_answer(url: str, payload: dict) -> Dict:
 
 
 # ---------------------------
+# Auto-start solver
+# ---------------------------
+
+async def auto_start_solver():
+    global SOLVER_RUNNING
+
+    await asyncio.sleep(0.5)
+
+    if SOLVER_RUNNING:
+        print("[AUTO] Solver already running")
+        return
+
+    if not CURRENT_QUIZ_URL:
+        print("[AUTO] No quiz URL available")
+        return
+
+    SOLVER_RUNNING = True
+    print("[AUTO] Resuming quiz from stored URL")
+
+    payload = {
+        "email": STUDENT_EMAIL,
+        "secret": STUDENT_SECRET,
+        "url": CURRENT_QUIZ_URL
+    }
+
+    await solve_quiz(payload)
+
+    SOLVER_RUNNING = False
+    print("[AUTO] Solver finished")
+
+
+# ---------------------------
 # Startup hook
 # ---------------------------
 
 @app.on_event("startup")
 async def initial_submission():
+    global CURRENT_QUIZ_URL
+
     print("[STARTUP] API is starting up")
 
     if not STUDENT_EMAIL or not STUDENT_SECRET:
-        print("[STARTUP] Skipped initial submission (missing email or secret)")
+        print("[STARTUP] Missing STUDENT_EMAIL or STUDENT_SECRET")
         return
 
     payload = {
@@ -85,8 +136,18 @@ async def initial_submission():
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.post(EVAL_API, json=payload)
             resp.raise_for_status()
-            print("[STARTUP] Initial submission response:", resp.json())
-            solve(resp.json())
+            data = resp.json()
+
+            print("[STARTUP] Initial submission response:", data)
+
+            CURRENT_QUIZ_URL = data.get("url")
+
+            if CURRENT_QUIZ_URL:
+                print("[STARTUP] Stored quiz URL:", CURRENT_QUIZ_URL)
+                asyncio.create_task(auto_start_solver())
+            else:
+                print("[STARTUP] No quiz URL returned")
+
     except Exception as e:
         print("[STARTUP] Initial submission failed:", str(e))
 
@@ -115,7 +176,7 @@ async def solve_quiz(payload: dict):
 
         raw_html = await fetch_html(url)
         body_html = extract_body(raw_html)
-        submit_url = extract_submit_url(body_html)
+        submit_url = extract_submit_url(body_html, url)
 
         # Ask AI
         if attempts == 0:
@@ -158,7 +219,7 @@ async def solve_quiz(payload: dict):
         next_url = response.get("url")
 
         if correct:
-            print("[RESULT] Answer is CORRECT")
+            print("[RESULT] ✅ Answer is CORRECT")
             if next_url:
                 print(f"[RESULT] Moving to next quiz URL: {next_url}")
                 url = next_url
@@ -167,7 +228,7 @@ async def solve_quiz(payload: dict):
             print("[RESULT] Quiz finished successfully")
             return response
 
-        print("[RESULT] Answer is INCORRECT")
+        print("[RESULT] ❌ Answer is INCORRECT")
         print(f"[RESULT] Reason: {reason}")
         print(f"[RESULT] Next URL (if any): {next_url}")
 
@@ -191,29 +252,41 @@ async def solve_quiz(payload: dict):
 
 @app.post("/solve")
 async def solve(request: Request):
+    global CURRENT_QUIZ_URL
+
     print("[API] /solve endpoint hit")
 
+    body = None
     try:
         body = await request.json()
+        print("[API] JSON received:", body)
     except:
-        print("[API] Invalid JSON received")
-        raise HTTPException(status_code=400, detail="Invalid JSON")
+        print("[API] No JSON body received")
+
+    if not body:
+        if not CURRENT_QUIZ_URL:
+            raise HTTPException(status_code=400, detail="No quiz URL available")
+
+        payload = {
+            "email": STUDENT_EMAIL,
+            "secret": STUDENT_SECRET,
+            "url": CURRENT_QUIZ_URL
+        }
+
+        print("[API] Resuming solver with stored quiz URL")
+        return await solve_quiz(payload)
 
     if not isinstance(body, dict):
-        print("[API] JSON is not an object")
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
     for field in ("email", "secret", "url"):
         if field not in body:
-            print(f"[API] Missing field: {field}")
-            raise HTTPException(
-                status_code=400,
-                detail=f"Missing field: {field}"
-            )
+            raise HTTPException(status_code=400, detail=f"Missing field: {field}")
 
     if body["secret"] != STUDENT_SECRET:
-        print("[API] Invalid secret provided")
         raise HTTPException(status_code=403, detail="Invalid secret")
 
+    CURRENT_QUIZ_URL = body["url"]
     print("[API] Payload validated, starting solver")
+
     return await solve_quiz(body)
